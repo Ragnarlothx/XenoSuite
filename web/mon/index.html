@@ -60,16 +60,22 @@
       </section>
       <section id="view-sensors" class="view">
         <div class="toolbar">
-          <input type="search" id="se-filter" class="filter" placeholder="Filter sensors…" spellcheck="false">
-          <div class="chips" id="se-types"></div>
+          <input type="search" id="se-filter" class="filter" aria-label="Search hardware, sensor or rail" placeholder="Search hardware, sensor or rail…" spellcheck="false">
+          <button class="btn sm sec" id="se-volts" aria-pressed="false">Voltages only</button>
+          <button class="btn sm sec" id="se-all">Show all</button>
           <span class="grow"></span>
           <button class="btn sm sec" id="se-reset">Reset min/max</button>
           <button class="btn sm sec" id="se-report">Full HW report</button>
           <button class="btn sm" id="se-log">Start CSV log</button>
         </div>
+        <div class="toolbar se-options">
+          <div class="chips" id="se-types" aria-label="Sensor types"></div>
+          <span id="se-count" class="muted" role="status"></span>
+          <button class="btn sm sec" id="se-fold" disabled>Collapse all</button>
+        </div>
         <div class="vbody" style="padding-top:8px">
           <div id="se-pinned" class="grid g-tiles"></div>
-          <table class="t" id="se-table"><thead><tr><th style="width:24px"></th><th>Sensor</th><th class="r">Value</th><th class="r">Min</th><th class="r">Max</th><th>History</th><th>Type</th></tr></thead><tbody></tbody></table>
+          <table class="t" id="se-table"><thead><tr><th aria-label="Pin"></th><th>Sensor</th><th class="r">Current</th><th class="r">Min</th><th class="r">Max</th><th class="r" title="Mean of available readings in the graph history">Average</th><th>History</th></tr></thead><tbody></tbody></table>
         </div>
       </section>
       <section id="view-network" class="view">

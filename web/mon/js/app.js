@@ -27,9 +27,17 @@ function sensorsOf(hwId) {
   if (sensByHwVer !== St.hwVer) {            // sensor set only changes with a new meta version — index it once
     sensByHwVer = St.hwVer; sensByHw = new Map();
     const add = (k, s) => { let a = sensByHw.get(k); if (!a) sensByHw.set(k, a = []); a.push(s); };
-    for (const s of St.tick.hw.sensors) { add(s.hw, s); const par = (St.hw.get(s.hw) || {}).parent; if (par) add(par, s); }
+    for (const s of St.tick.hw.sensors) {
+      for (const hw of hardwarePath(s.hw)) add(hw.id, s);
+    }
   }
   return sensByHw.get(hwId) || [];
+}
+// Child controllers report readings on behalf of their parent board. Keep both names.
+function hardwarePath(id) {
+  const path = [];
+  for (let hw = St.hw.get(id); hw && !path.includes(hw); hw = St.hw.get(hw.parent)) path.push(hw);
+  return path.length ? path : [{ id, name: id, type: 'Hardware' }];
 }
 
 /* The host sends the sensor table (ids/names/types) only when it changes, then a flat value array per tick.
@@ -64,6 +72,8 @@ function derive() {
   // CPU
   const cpuHw = hwOf('Cpu')[0];
   D.cpuName = cpuHw ? cpuHw.name : (St.info.cpuName || 'CPU');
+  D.cpuTempS = D.cpuPowerS = D.cpuClock = D.cpuClockMax = D.cpuVolt = null;
+  D.cpuCoreClocks = [];
   if (cpuHw) {
     const ss = sensorsOf(cpuHw.id);
     D.cpuTempS = pick(ss, 'Temperature', 'Core (Tctl/Tdie)', 'CPU Package', 'Core (Tdie)', 'Core (Tctl)', /package/i, /tdie|tctl/i, /core/i);
@@ -71,7 +81,9 @@ function derive() {
     const clocks = ss.filter(s => s.t === 'Clock' && /^(Core|CPU Core) #\d+/.test(s.n) && s.v != null);
     D.cpuClock = clocks.length ? clocks.reduce((a, s) => a + s.v, 0) / clocks.length : null;
     D.cpuClockMax = clocks.length ? Math.max(...clocks.map(s => s.v)) : null;
-    D.cpuVolt = val(pick(ss, 'Voltage', /core.*(svi|vid)/i, /^core$/i, /vcore/i));
+    // VID is a request, not a measured core rail.
+    D.cpuVolt = val(pick(ss.filter(s => s.v != null && !/vid\b/i.test(s.n)), 'Voltage',
+      /core.*svi/i, /\bvcore\b/i, /^(cpu )?core( voltage)?$/i));
     D.cpuCoreClocks = clocks;
   }
   D.cpuTemp = val(D.cpuTempS) || null; D.cpuPower = val(D.cpuPowerS) || null;   // 0 = sensor not readable (no admin / no PawnIO)
@@ -128,8 +140,10 @@ function onTick(t) {
   if (t.hw) {
     if (St.hwVerSeen !== St.hwVer) {
       St.hwVerSeen = St.hwVer;
+      St.hw.clear();
       for (const x of t.hw.hw) St.hw.set(x.id, x);
       St.sens.clear(); for (const s of t.hw.sensors) St.sens.set(s.id, s);
+      for (const id of H.sens.keys()) if (!St.sens.has(id)) H.sens.delete(id);
     }
     for (const s of t.hw.sensors) ring(H.sens, s.id).push(s.v);
   }
@@ -193,13 +207,33 @@ function statusbar() {
 
 /* ---------- alerts ---------- */
 const lastAlert = {};
+const cpuWindow = [];
+// Each CPU sample covers the time since the preceding sample. Discard a paused
+// interval and weight partial intervals at the start of the ten-second window.
+function cpuAverage10s(now, load) {
+  const last = cpuWindow.at(-1);
+  if (last && (now <= last.time || now - last.time > S.interval * 2 + 500)) cpuWindow.length = 0;
+  cpuWindow.push({ time: now, load });
+  const start = now - 10000;
+  while (cpuWindow.length > 1 && cpuWindow[1].time <= start) cpuWindow.shift();
+  if (cpuWindow[0].time > start) return null;
+  let total = 0;
+  for (let i = 1; i < cpuWindow.length; i++)
+    total += cpuWindow[i].load * (cpuWindow[i].time - Math.max(start, cpuWindow[i - 1].time));
+  return total / 10000;
+}
 function alerts() {
-  const a = S.alerts; if (!a.on) { $('#sb-alert').className = 'st'; $('#sb-alert').textContent = ''; return; }
+  const a = S.alerts;
+  if (!a.on || !a.cpuLoad) cpuWindow.length = 0;
+  if (!a.on) { $('#sb-alert').className = 'st'; $('#sb-alert').textContent = ''; return; }
   const hits = [];
   if (a.cpuTemp && D.cpuTemp > a.cpuTemp) hits.push(`CPU ${F.temp(D.cpuTemp)}`);
   D.gpus.forEach((g, i) => { const tt = Math.max(g.temp || 0, g.hot ? g.hot - 10 : 0); if (a.gpuTemp && tt > a.gpuTemp) hits.push(`GPU${i} ${F.temp(tt === g.temp ? g.temp : g.hot)}${tt === g.temp ? '' : ' hot spot'}`); });
   if (a.ram && D.memPct > a.ram) hits.push(`RAM ${D.memPct.toFixed(0)}%`);
-  if (a.cpuLoad && H.cpu.count > 10) { let s = 0; for (let k = H.cpu.n - 10; k < H.cpu.n; k++) s += H.cpu.get(k) || 0; if (s / 10 > a.cpuLoad) hits.push(`CPU load ${(s / 10).toFixed(0)}% (10s)`); }
+  if (a.cpuLoad) {
+    const avg = cpuAverage10s(St.tick.t, St.tick.cpu.total);
+    if (avg != null && avg > a.cpuLoad) hits.push(`CPU load ${avg.toFixed(0)}% (10s)`);
+  }
   const sb = $('#sb-alert');
   sb.className = 'st' + (hits.length ? ' alert' : ''); sb.textContent = hits.length ? '⚠ ' + hits.join(' · ') : '';
   const now = Date.now();
@@ -424,7 +458,17 @@ async function boot() {
   });
   let first = true;
   Host.on('tick', t => {
-    if (first) { first = false; setTimeout(() => $('#boot').remove(), 150); setView(S.startView || 'overview'); }
+    if (first) {
+      first = false;
+      setTimeout(() => {
+        $('#boot').remove();
+        const result = St.info.updateResult;
+        if (result === 'installed') toast('Updated to XenoSuite ' + St.info.version);
+        if (result === 'restored' || result === 'stopped')
+          toast('Update failed. Your previous version is still installed. See _selfupdate\\update.log.', 'error', 10000);
+      }, 150);
+      setView(S.startView || 'overview');
+    }
     onTick(t);
     if (!St.diagDone && St.tick.hw) { St.diagDone = true; logToHost('diag', 'hw: ' + [...St.hw.values()].map(x => x.type + '=' + x.name).join(' | ') + ' || gpus: ' + D.gpus.map(g => g.name + ' load=' + g.load + ' sensors=' + g.sensors.length).join(' | ')); }
   });
@@ -452,7 +496,7 @@ async function boot() {
     if (e.ctrlKey && e.key.toLowerCase() === 'f') { e.preventDefault(); const f = $(`#view-${St.view} input[type=search]`); if (f) { f.focus(); f.select(); } return; }
     if (e.key === 'F12') { Host.call('devTools'); return; }
     if (inInput) { if (e.key === 'Escape') e.target.blur(); return; }
-    if (e.key === ' ') { e.preventDefault(); togglePause(); return; }
+    if (e.key === ' ' && !e.target.closest('button')) { e.preventDefault(); togglePause(); return; }
     if (e.key === 'F5') { e.preventDefault(); const v = Views[St.view]; v && v.refresh && v.refresh(); return; }
     if (/^[0-9]$/.test(e.key) && !e.ctrlKey && !e.altKey) { setView(VIEW_KEYS[(+e.key + 9) % 10]); return; }
     const v = Views[St.view]; if (v && v.key) v.key(e);

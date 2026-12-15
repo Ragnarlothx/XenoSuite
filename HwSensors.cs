@@ -32,11 +32,12 @@ namespace XenoSuite
         bool metaWanted = true;
         int sentVersion = -1;
         Thread th;
+        readonly ManualResetEventSlim stop = new();
 
         // live sensor set (sensor thread only)
         ISensor[] sens = Array.Empty<ISensor>();
         // snapshot (snapLock)
-        string[] ids = Array.Empty<string>(), hwIds = Array.Empty<string>(), types = Array.Empty<string>(), names = Array.Empty<string>();
+        string[] ids = Array.Empty<string>(), hwIds = Array.Empty<string>(), types = Array.Empty<string>(), names = Array.Empty<string>(), csvLabels = Array.Empty<string>();
         int[] idx = Array.Empty<int>();
         double?[] vals = Array.Empty<double?>(), mins = Array.Empty<double?>(), maxs = Array.Empty<double?>();
         (string id, string name, string type, string parent)[] hwMeta = Array.Empty<(string, string, string, string)>();
@@ -69,22 +70,25 @@ namespace XenoSuite
             if (!Ok || th != null) return;
             th = new Thread(() =>
             {
-                while (true)
+                while (!stop.IsSet)
                 {
                     var sw = Stopwatch.StartNew();
                     if (isActive()) { try { Update(); } catch (Exception ex) { Log.Write("lhm.update", ex.Message); } }
-                    Thread.Sleep(Math.Max(50, interval() - (int)sw.ElapsedMilliseconds));
+                    stop.Wait(Math.Max(50, interval() - (int)sw.ElapsedMilliseconds));
                 }
             }) { IsBackground = true, Name = "XenoSuite.Sensors", Priority = ThreadPriority.AboveNormal };
             th.Start();
         }
 
-        IEnumerable<IHardware> All()
+        IEnumerable<IHardware> All() => Walk(pc.Hardware);
+
+        static IEnumerable<IHardware> Walk(IEnumerable<IHardware> hardware)
         {
-            foreach (var h in pc.Hardware)
+            foreach (var h in hardware)
             {
                 yield return h;
-                foreach (var s in h.SubHardware) yield return s;
+                var children = h.SubHardware;
+                if (children.Length > 0) foreach (var s in Walk(children)) yield return s;
             }
         }
 
@@ -96,19 +100,20 @@ namespace XenoSuite
             if (!Ok) return;
             lock (updLock)
             {
+                if (stop.IsSet) return;
                 var cycle = Stopwatch.StartNew();
                 long now = Environment.TickCount64;
                 bool doSlow = now - lastSlow >= SlowMs - 50;
                 if (doSlow) lastSlow = now;
-                foreach (var h in pc.Hardware)
+                foreach (var h in All())
                 {
                     if (!doSlow && IsSlow(h.HardwareType)) continue;
                     long t0 = Stopwatch.GetTimestamp();
-                    try { h.Update(); foreach (var s in h.SubHardware) s.Update(); } catch { }
+                    try { h.Update(); } catch { } // One unavailable device must not suppress its siblings.
                     double ms = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
                     UpdateMs.AddOrUpdate(h.HardwareType + ":" + h.Name, ms, (_, old) => old * 0.8 + ms * 0.2);
                 }
-                bool changed = SensorSetChanged();
+                bool changed = MetaVersion == 0 || SensorSetChanged();
                 lock (snapLock)
                 {
                     if (changed) RebuildMeta();
@@ -134,19 +139,34 @@ namespace XenoSuite
 
         void RebuildMeta()
         {
-            var ls = new List<ISensor>(sens.Length + 16); var hw = new List<string>(sens.Length + 16);
-            foreach (var h in All())
+            // Some providers reuse an index. For example, NVIDIA GPU Bus and GPU Memory
+            // can both be Load #3. Assign IDs before filtering out unavailable readings
+            // so a missing value cannot change the other sensor's history or pin.
+            var inventory = All().ToArray();
+            var entries = inventory.SelectMany(h => h.Sensors, (h, s) => (hardware: h, sensor: s)).ToArray();
+            var used = new HashSet<string>(StringComparer.Ordinal);
+            var keys = new Dictionary<ISensor, string>(ReferenceEqualityComparer.Instance);
+            foreach (var (_, sensor) in entries.OrderByDescending(x => x.sensor.Name, StringComparer.Ordinal))
             {
-                var hid = h.Identifier.ToString();
-                foreach (var s in h.Sensors) { if (s.Value == null && s.Min == null) continue; ls.Add(s); hw.Add(hid); }
+                string raw = sensor.Identifier.ToString(), key = raw;
+                if (!used.Add(key))
+                {
+                    string named = raw + "/" + Uri.EscapeDataString(sensor.Name);
+                    key = named;
+                    for (int n = 2; !used.Add(key); n++) key = named + "-" + n;
+                }
+                keys[sensor] = key;
             }
-            sens = ls.ToArray(); hwIds = hw.ToArray();
-            ids = sens.Select(s => s.Identifier.ToString()).ToArray();
+            var active = entries.Where(x => x.sensor.Value != null || x.sensor.Min != null).ToArray();
+            sens = active.Select(x => x.sensor).ToArray();
+            hwIds = active.Select(x => x.hardware.Identifier.ToString()).ToArray();
+            ids = sens.Select(s => keys[s]).ToArray();
             types = sens.Select(s => s.SensorType.ToString()).ToArray();
             names = sens.Select(s => s.Name).ToArray();
+            csvLabels = names.Select((n, i) => $"{n} ({types[i]}) {ids[i]}").ToArray();
             idx = sens.Select(s => s.Index).ToArray();
             vals = new double?[sens.Length]; mins = new double?[sens.Length]; maxs = new double?[sens.Length];
-            hwMeta = All().Select(h => (h.Identifier.ToString(), h.Name, h.HardwareType.ToString(), h.Parent?.Identifier.ToString())).ToArray();
+            hwMeta = inventory.Select(h => (h.Identifier.ToString(), h.Name, h.HardwareType.ToString(), h.Parent?.Identifier.ToString())).ToArray();
             MetaVersion++;
         }
 
@@ -197,7 +217,7 @@ namespace XenoSuite
         /// For the CSV logger: (ids, "name (type) id" labels, current values).
         public (string[] ids, string[] labels, double?[] vals) Table()
         {
-            lock (snapLock) return (ids, names.Select((n, i) => $"{n} ({types[i]}) {ids[i]}").ToArray(), (double?[])vals.Clone());
+            lock (snapLock) return (ids, csvLabels, (double?[])vals.Clone());
         }
 
         public string ProfileText() =>
@@ -211,6 +231,15 @@ namespace XenoSuite
 
         public string Report() { lock (updLock) return Ok ? pc.GetReport() : Error; }
 
-        public void Dispose() { try { lock (updLock) pc?.Close(); } catch { } }
+        public void Dispose()
+        {
+            stop.Set();
+            th?.Join(1000);
+            lock (updLock)
+            {
+                Ok = false;
+                try { pc?.Close(); } catch { }
+            }
+        }
     }
 }

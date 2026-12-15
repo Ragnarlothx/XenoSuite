@@ -16,22 +16,21 @@ namespace XenoSuite
     /// <summary>
     /// Updates XenoSuite from the latest GitHub release: check, download (SHA-256 checked against GitHub's digest),
     /// unpack, then a small script waits for the app to close, copies the new files over this folder and reopens it.
-    /// User data lives in %AppData%\XenoSuite, not in the install folder, so nothing personal is touched. Nothing
-    /// happens without the user clicking Update. Ported from XenoStudio's proven updater.
+    /// The installer only replaces packaged files. Settings under AppData and reports
+    /// under Documents remain outside the update. Checks and installs are user initiated.
     /// </summary>
     public static class Updater
     {
         public const string Repo = "Ragnarlothx/XenoSuite";
-        public static string Base => AppContext.BaseDirectory.TrimEnd('\\');
+        public static string Base => Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
         public static readonly string Dir = Path.Combine(AppContext.BaseDirectory, "_selfupdate");
-        public static readonly string Lock = Path.Combine(Dir, "installing.lock");
+        const string InstallEvent = @"Local\XenoSuite.Update.v1";
         static readonly HttpClient Http = MakeClient();
 
         static HttpClient MakeClient()
         {
             var h = new HttpClient { Timeout = TimeSpan.FromMinutes(30) };
             h.DefaultRequestHeaders.UserAgent.ParseAdd("XenoSuite-updater");
-            h.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
             return h;
         }
 
@@ -51,7 +50,7 @@ namespace XenoSuite
             public string Why { get; set; }
         }
 
-        static Version V(string s) => Version.TryParse(Regex.Match(s ?? "", @"\d+(\.\d+){1,3}").Value, out var v) ? v : new Version(0, 0);
+        static Version V(string s) => Version.TryParse(s, out var v) ? v : throw new InvalidDataException("Invalid release version.");
 
         public static string CurrentVersion() =>
             FileVersionInfo.GetVersionInfo(Path.Combine(Base, "XenoSuite.dll")).ProductVersion?.Split('+')[0]
@@ -59,45 +58,76 @@ namespace XenoSuite
 
         public static async Task<Info> Check(CancellationToken ct = default)
         {
-            var current = CurrentVersion();
-            var j = JsonNode.Parse(await Http.GetStringAsync($"https://api.github.com/repos/{Repo}/releases/latest", ct));
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(20));
+            var json = await Http.GetStringAsync($"https://api.github.com/repos/{Repo}/releases/latest", timeout.Token);
+            return ReadRelease(JsonNode.Parse(json), CurrentVersion());
+        }
+
+        internal static Info ReadRelease(JsonNode j, string current)
+        {
             var tag = (string)j["tag_name"] ?? "";
+            if (!Regex.IsMatch(tag, @"\A[vV]?\d+\.\d+\.\d+\z") || (bool?)j["prerelease"] == true || (bool?)j["draft"] == true)
+                throw new InvalidDataException("GitHub did not return a stable XenoSuite release.");
+            var latest = tag.TrimStart('v', 'V');
             var asset = (j["assets"] as JsonArray)?.FirstOrDefault(a =>
-                Regex.IsMatch((string)a?["name"] ?? "", @"^XenoSuite-v?[\d.]+-win-x64\.zip$", RegexOptions.IgnoreCase));
+                Regex.IsMatch((string)a?["name"] ?? "", $@"\AXenoSuite-v?{Regex.Escape(latest)}-win-x64\.zip\z", RegexOptions.IgnoreCase));
             var i = new Info
             {
-                Current = current, Latest = tag.TrimStart('v', 'V'), Newer = V(tag) > V(current),
+                Current = current, Latest = latest, Newer = V(latest) > V(current),
                 Notes = (string)j["body"] ?? "", Url = (string)j["html_url"], Published = (string)j["published_at"],
                 Asset = (string)asset?["name"], Size = (long?)asset?["size"] ?? 0, Digest = (string)asset?["digest"],
                 DownloadUrl = (string)asset?["browser_download_url"],
             };
-            if (asset == null) i.Why = "The latest release has no Windows download.";
-            else if (!Writable()) i.Why = "This folder can't be written to (for example Program Files). Download the new version from the release page instead.";
+            if (asset == null || i.Size <= 0) i.Why = "The release has no matching Windows x64 download.";
+            else if (!Regex.IsMatch(i.Digest ?? "", @"\Asha256:[0-9a-fA-F]{64}\z"))
+                i.Why = "GitHub has no SHA-256 checksum for this download. Installation is disabled.";
+            else if (i.DownloadUrl != $"https://github.com/{Repo}/releases/download/{tag}/{i.Asset}")
+                i.Why = "The download is outside the expected XenoSuite release.";
+            else if (i.Newer && !Writable()) i.Why = "The install folder is read-only. Download the ZIP from the release page instead.";
             i.CanInstall = i.Why == null;
             return i;
         }
 
+        static void EnsureWorkspace()
+        {
+            if ((Directory.CreateDirectory(Dir).Attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("The update directory cannot be a link.");
+        }
+
         static bool Writable()
         {
-            try { Directory.CreateDirectory(Dir); var t = Path.Combine(Dir, ".write-test"); File.WriteAllText(t, "x"); File.Delete(t); return true; }
+            try
+            {
+                EnsureWorkspace();
+                using var test = new FileStream(Path.Combine(Dir, Path.GetRandomFileName()), FileMode.CreateNew,
+                    FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
+                return true;
+            }
             catch { return false; }
         }
 
         /// <summary>Downloads the zip, checks its SHA-256 against GitHub's digest, unpacks it, and returns the folder holding the new XenoSuite.exe.</summary>
         public static async Task<string> DownloadAndStage(Info i, Action<int> progress, CancellationToken ct = default)
         {
-            Directory.CreateDirectory(Dir);
-            var zip = Path.Combine(Dir, i.Asset);
+            if (!i.Newer || !i.CanInstall) throw new InvalidOperationException(i.Why ?? "No update available.");
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromMinutes(15));
+            ct = timeout.Token;
+            EnsureWorkspace();
+            var zip = Path.Combine(Dir, Path.GetRandomFileName());
+            using var dst = new FileStream(zip, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 65536,
+                FileOptions.DeleteOnClose | FileOptions.Asynchronous);
             using (var resp = await Http.GetAsync(i.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, ct))
             {
                 resp.EnsureSuccessStatusCode();
-                var total = resp.Content.Headers.ContentLength ?? i.Size;
+                var total = i.Size;
                 using var src = await resp.Content.ReadAsStreamAsync(ct);
-                using var dst = File.Create(zip);
                 using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                 var buf = new byte[1 << 16]; long done = 0; int last = -1, n;
                 while ((n = await src.ReadAsync(buf, ct)) > 0)
                 {
+                    if (done + n > total) throw new InvalidDataException("Download exceeded the published file size.");
                     await dst.WriteAsync(buf.AsMemory(0, n), ct);
                     sha.AppendData(buf, 0, n);
                     done += n;
@@ -105,72 +135,72 @@ namespace XenoSuite
                     if (pct != last) { last = pct; progress?.Invoke(pct); }
                 }
                 var hash = "sha256:" + Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant();
-                if (!string.IsNullOrEmpty(i.Digest) && !string.Equals(hash, i.Digest, StringComparison.OrdinalIgnoreCase))
+                if (done != total || !string.Equals(hash, i.Digest, StringComparison.OrdinalIgnoreCase))
                 {
-                    dst.Close(); File.Delete(zip);
-                    throw new Exception("The download didn't match GitHub's checksum, so it was deleted. Try again later.");
+                    throw new InvalidDataException("Download failed the size or SHA-256 check. Try again later.");
                 }
             }
+            dst.Position = 0;
+            return Stage(dst, i.Latest);
+        }
 
+        internal static string Stage(Stream zip, string latest)
+        {
+            EnsureWorkspace();
             var stage = Path.Combine(Dir, "new");
-            if (Directory.Exists(stage)) Directory.Delete(stage, true);
+            if (Directory.Exists(stage))
+            {
+                if ((File.GetAttributes(stage) & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("The staging directory cannot be a link.");
+                Directory.Delete(stage, true);
+            }
             ZipFile.ExtractToDirectory(zip, stage);   // throws on entries that would escape the folder
-            File.Delete(zip);
-            var exe = Directory.GetFiles(stage, "XenoSuite.exe", SearchOption.AllDirectories).OrderBy(p => p.Length).FirstOrDefault()
-                      ?? throw new Exception("The download doesn't contain XenoSuite.exe.");
-            var root = Path.GetDirectoryName(exe);
+            var exes = Directory.GetFiles(stage, "XenoSuite.exe", SearchOption.AllDirectories);
+            if (exes.Length != 1) throw new InvalidDataException("Expected one XenoSuite.exe in the download.");
+            var root = Path.GetDirectoryName(exes[0]);
+            if (root != stage && Path.GetDirectoryName(root) != stage)
+                throw new InvalidDataException("The package contains too many nested folders.");
             var dll = Path.Combine(root, "XenoSuite.dll");
-            if (!File.Exists(dll)) throw new Exception("The download is incomplete (XenoSuite.dll missing).");
+            foreach (var file in new[] { "XenoSuite.dll", "XenoSuite.runtimeconfig.json", "XenoSuite.deps.json", "coreclr.dll",
+                                        "hostfxr.dll", "WebView2Loader.dll", @"web\mon\index.html", @"web\disk\index.html", @"web\audit\index.html" })
+                if (!File.Exists(Path.Combine(root, file))) throw new InvalidDataException($"The download is incomplete ({file} missing).");
             var got = FileVersionInfo.GetVersionInfo(dll).ProductVersion?.Split('+')[0];
-            if (V(got) != V(i.Latest)) throw new Exception($"The download is version {got}, expected {i.Latest}.");
-            if (Directory.Exists(Path.Combine(root, "_selfupdate"))) Directory.Delete(Path.Combine(root, "_selfupdate"), true);
+            if (V(got) != V(latest)) throw new InvalidDataException($"The download is version {got}, expected {latest}.");
+            if (Directory.Exists(Path.Combine(root, "_selfupdate"))) throw new InvalidDataException("Unexpected updater directory in package.");
             return root;
         }
 
-        /// <summary>Starts the hidden install script. It waits for this process to exit; the caller then closes the window.</summary>
-        public static void LaunchInstaller(string staged)
+        // A kernel event is held by both processes during hand-off and released by Windows
+        // even after a crash. A stale file can no longer block all subsequent launches.
+        public static bool Installing
         {
-            var script = Path.Combine(Dir, "apply.ps1");
-            File.WriteAllText(script, Script, new UTF8Encoding(true));
-            var psi = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Dir };
-            foreach (var a in new[] { "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", script,
-                                      "-ProcId", Environment.ProcessId.ToString(), "-Src", staged, "-Dst", Base, "-Lock", Lock })
-                psi.ArgumentList.Add(a);
-            Process.Start(psi);
+            get
+            {
+                if (!EventWaitHandle.TryOpenExisting(InstallEvent, out var handle)) return false;
+                handle.Dispose();
+                return true;
+            }
         }
 
-        // Runs after XenoSuite exits. Holds installing.lock while copying, keeps one backup of the previous version
-        // in _selfupdate\previous, retries locked files, then reopens the app. User data is in %AppData%, untouched.
-        const string Script = @"param([int]$ProcId, [string]$Src, [string]$Dst, [string]$Lock)
-$ErrorActionPreference = 'Continue'
-$log = Join-Path (Split-Path $Lock) 'update.log'
-function Log($t) { ""$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $t"" | Add-Content $log }
-function Busy { @(Get-Process XenoSuite -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($Dst, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0 }
-Set-Content $Lock (Get-Date -Format o)
-Log ""waiting for XenoSuite (pid $ProcId) to close""
-try { Wait-Process -Id $ProcId -Timeout 120 -ErrorAction SilentlyContinue } catch { }
-for ($i = 0; (Busy) -and $i -lt 60; $i++) { Start-Sleep 2 }
-Start-Sleep 1
-$prev = Join-Path (Split-Path $Lock) 'previous'
-Log ""backing up the current version to $prev""
-robocopy $Dst $prev /MIR /XD _selfupdate /NFL /NDL /NJH /NJS | Out-Null
-for ($attempt = 1; $attempt -le 10; $attempt++) {
-    Set-Content $Lock (Get-Date -Format o)
-    robocopy $Src $Dst /E /XD _selfupdate /R:3 /W:1 /NFL /NDL /NJH /NJS | Out-Null
-    $rc = $LASTEXITCODE
-    Log ""copy attempt ${attempt}: robocopy exit $rc (0-7 = ok)""
-    if ($rc -lt 8) {
-        Remove-Item $Lock -ErrorAction SilentlyContinue
-        Remove-Item (Split-Path $Src) -Recurse -Force -ErrorAction SilentlyContinue
-        Start-Process (Join-Path $Dst 'XenoSuite.exe') -WorkingDirectory $Dst
-        Log 'updated; XenoSuite reopened'
-        exit 0
-    }
-    Start-Sleep 3
-}
-Remove-Item $Lock -ErrorAction SilentlyContinue
-Log ""FAILED: some files stayed locked. The previous version is in $prev; copy it back over $Dst if XenoSuite won't start.""
-Start-Process (Join-Path $Dst 'XenoSuite.exe') -WorkingDirectory $Dst
-";
+        public static void LaunchInstaller(string staged)
+        {
+            using var ready = new EventWaitHandle(false, EventResetMode.ManualReset, InstallEvent, out bool created);
+            if (!created) throw new InvalidOperationException("An update is already in progress.");
+            using var stream = typeof(Updater).Assembly.GetManifestResourceStream("XenoSuite.InstallUpdate.ps1");
+            using var reader = new StreamReader(stream);
+            var script = Convert.ToBase64String(Encoding.Unicode.GetBytes(reader.ReadToEnd()));
+            var shell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+            var psi = new ProcessStartInfo(shell) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Dir };
+            foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", script })
+                psi.ArgumentList.Add(arg);
+            psi.Environment["XENO_SOURCE"] = staged;
+            psi.Environment["XENO_TARGET"] = Base;
+            psi.Environment["XENO_PARENT"] = Environment.ProcessId.ToString();
+            psi.Environment["XENO_READY"] = InstallEvent;
+            using var child = Process.Start(psi);
+            for (int n = 0; n < 150 && !child.HasExited; n++)
+                if (ready.WaitOne(100)) return;
+            throw new InvalidOperationException("The installer could not start. XenoSuite will remain open.");
+        }
     }
 }

@@ -135,6 +135,7 @@ namespace XenoSuite
     {
         static int seq;
         static readonly ConcurrentDictionary<int, Job> all = new();
+        public static bool HasRunning => all.Values.Any(j => j.State == "running");
 
         public static object Start(string kind, string title, Func<Job, object> work)
         {

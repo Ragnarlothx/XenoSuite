@@ -16,13 +16,8 @@ namespace XenoSuite
         protected override void OnStartup(StartupEventArgs e)
         {
             base.OnStartup(e);
-            // An update is mid-install (the script is swapping files): wait briefly, then let it relaunch us.
-            try
-            {
-                for (int i = 0; System.IO.File.Exists(Updater.Lock) && i < 30; i++) System.Threading.Thread.Sleep(1000);
-                if (System.IO.File.Exists(Updater.Lock)) { Shutdown(); return; }
-            }
-            catch { }
+            // Exit immediately so a second launch never holds files open during a swap.
+            if (Updater.Installing) { Shutdown(); return; }
             mutex = new Mutex(true, "XenoSuite.SingleInstance.v1", out bool fresh);
             if (!fresh)
             {

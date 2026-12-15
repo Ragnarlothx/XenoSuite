@@ -14,6 +14,7 @@
     <PlatformTarget>x64</PlatformTarget>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>true</SelfContained>
+    <RuntimeFrameworkVersion>8.0.34</RuntimeFrameworkVersion>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <!-- workstation GC: server GC keeps a heap per core (hundreds of MB idle) — wrong trade for an always-open monitor -->
     <ServerGarbageCollection>false</ServerGarbageCollection>
@@ -29,15 +30,16 @@
   </PropertyGroup>
   <ItemGroup>
     <Resource Include="xenosuite.ico" />
+    <EmbeddedResource Include="InstallUpdate.ps1" LogicalName="XenoSuite.InstallUpdate.ps1" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4402.50" />
     <PackageReference Include="LibreHardwareMonitorLib" Version="0.9.6" />
-    <PackageReference Include="System.Management" Version="10.0.2" />
+    <PackageReference Include="System.Management" Version="10.0.16" />
     <PackageReference Include="System.IO.Hashing" Version="8.0.0" />
     <PackageReference Include="System.Diagnostics.PerformanceCounter" Version="8.0.1" />
     <PackageReference Include="System.ServiceProcess.ServiceController" Version="8.0.1" />
-    <PackageReference Include="System.Diagnostics.EventLog" Version="8.0.1" />
+    <PackageReference Include="System.Diagnostics.EventLog" Version="8.0.2" />
   </ItemGroup>
   <ItemGroup>
     <Compile Remove="dist\**;bin\**;obj\**" />

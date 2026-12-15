@@ -90,13 +90,13 @@ class LineChart {
 }
 
 /* sparkline: no axes, optional fill */
-function spark(cv, ring, color, max, fill = true) {
+function spark(cv, ring, color, max, fill = true, min = 0) {
   const f = fit(cv); if (!f) return; const { ctx, w, h } = f; const n = ring.n;
-  const m = max || ring.max() || 1; const c = col(color);
+  const m = (max ?? (ring.max() || 1)) - min || 1; const c = col(color);
   ctx.beginPath(); let started = false, first = 0, lastX = 0;
   for (let k = 0; k < n; k++) {
     const v = ring.get(k); if (v == null) continue;
-    const x = w * k / (n - 1), y = h - 1 - clamp(v / m, 0, 1) * (h - 2);
+    const x = w * k / (n - 1), y = h - 1 - clamp((v - min) / m, 0, 1) * (h - 2);
     if (!started) { ctx.moveTo(x, y); started = true; first = x; } else ctx.lineTo(x, y); lastX = x;
   }
   if (!started) return;

@@ -6,8 +6,8 @@ C# .NET 8 WPF host with a WebView2 UI.
 
 ![Monitor overview](docs/screenshots/monitor-overview.png)
 
-> Screenshots are from a real PC. Serial numbers, machine name, IP/MAC addresses and similar identifiers
-> are replaced with `REDACTED` / `x.x.x.x`.
+> The voltage preview uses sample data. Screenshots from a real PC have serial numbers,
+> machine names and network addresses redacted.
 
 ---
 
@@ -19,7 +19,22 @@ C# .NET 8 WPF host with a WebView2 UI.
 | [**Disk**](#disk) | Partitions and volumes, SMART health, surface scans, file finder, duplicates, space analysis, recovery, USB tools, imaging, benchmarks |
 | [**Audit**](#audit) | Built-in security audit: 33 read-only checks, graded A–F, with fixes |
 
-Switch modules with the tabs at the top. Everything runs locally; nothing is sent anywhere.
+Switch modules with the tabs at the top. Sensor processing stays on the PC. Update checks
+contact GitHub on request. The network panel also contacts configured latency targets.
+
+## Updating XenoSuite
+
+For a first install or a version before 1.3.0, close the app and extract the entire
+[Windows x64 ZIP](https://github.com/Ragnarlothx/XenoSuite/releases/latest) into a dedicated folder.
+Run `XenoSuite.exe` from that folder. Settings live in `%APPDATA%\XenoSuite` and reports
+and logs are saved under Documents in `XenoSuite`.
+
+From 1.3.0, open **Monitor → Settings → Check for updates**. Review the version and
+release notes, finish disk tasks, stop CSV recording, then choose **Update now** and
+confirm the restart. XenoSuite checks the release tag, ZIP size, GitHub SHA-256 digest,
+bundled runtime and application version. A missing or mismatched checksum stops installation.
+The installer backs up the files it will replace in `_selfupdate\previous`, attempts to restore
+them if copying fails and records the outcome in `_selfupdate\update.log`.
 
 ---
 
@@ -32,7 +47,7 @@ Switch modules with the tabs at the top. Everything runs locally; nothing is sen
 | **Overview** | One-screen dashboard: CPU, memory, each GPU, network and disk I/O cards with sparklines; per-thread CPU load; hottest-first thermal list; fans and pumps |
 | **Performance** | Task-Manager-style detail per device (CPU, memory, every GPU, every disk, every network adapter): history charts, clocks, power, temperature, utilization, handles/threads, interrupts, DPC time, run queue, all raw CPU sensors |
 | **Processes** | Full process list: CPU, memory, commit, GPU and VRAM, disk read/write, threads, handles, priority, user, session, start time, path; **end, suspend, resume**, change **priority** and **CPU affinity**, loaded modules, open file location |
-| **Sensors** | Every hardware sensor (via LibreHardwareMonitor): temperatures, voltages, fan RPM and duty, clocks, loads, power; min/max tracking, favorites, filters by type, full hardware report, **CSV logging** |
+| **Sensors** | Expandable device and sensor groups, a voltage filter, current values, minimums, maximums, history averages, pinned graphs, hardware reports and CSV logging |
 | **Network** | Adapters with live throughput, active **TCP connections** per process, **latency targets** (gateway + your own hosts, pinged every 2 s), DNS lookup |
 | **Disks** | Per-volume free space, per-disk live read/write charts, latency, queue depth, IOPS, drive life, total data written, temperature |
 | **Services** | All Windows services with status, startup type, PID, account and description; **start, stop, restart, pause, continue** |
@@ -40,9 +55,26 @@ Switch modules with the tabs at the top. Everything runs locally; nothing is sen
 | **System** | Hardware and OS report: board, BIOS, CPU, memory modules, GPUs, drives, OS build |
 | **Health** | Quick system health summary |
 | **Mini mode** | A compact always-on-top bar with the key numbers |
-| **Settings** | Sample interval, always-on-top, theme, title bar, logging |
+| **Settings** | GitHub updates, sampling interval, history length, display options and alerts |
 
-![Sensors](docs/screenshots/monitor-sensors.png)
+### Reading voltages in 1.3.0
+
+Open **Monitor → Sensors** (shortcut **4**) and choose **Voltages only**. Expand a
+device or search for a controller, component or rail. **Show all** clears the filters.
+Ctrl-click a sensor type to isolate it. Use the star to keep a graph above the table.
+
+![Voltage groups using simulated hardware](docs/screenshots/monitor-voltages.png)
+
+- The device heading identifies the source. Readings from a motherboard controller
+  include its name. Each GPU has its own group.
+- A VID is a requested voltage. The CPU summary uses measured core readings when
+  available. Shared supply rails and unnamed inputs cannot identify individual
+  loads. Sensor availability depends on hardware, firmware, privileges and drivers.
+- Average covers valid samples in the configured graph history. Reset min/max affects
+  the extrema only. Hover over a voltage graph for its vertical scale.
+- NVIDIA bus and memory readings that share a driver index now have independent
+  histories, pins and CSV columns. The 10-second CPU alert uses elapsed time at every
+  sampling interval.
 
 ![Disks](docs/screenshots/monitor-disks.png)
 
@@ -117,11 +149,18 @@ dotnet publish -c Release -r win-x64 --self-contained true -o dist\XenoSuite
 Package everything in `dist\XenoSuite`, including the `web` folder. Building requires a .NET SDK that supports .NET 8. Hardware sensors come from
 [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor).
 
+For an updater-compatible stable release, tag the matching application version as
+`vX.Y.Z` and attach `XenoSuite-X.Y.Z-win-x64.zip`. Place the application files at
+the ZIP root or one directory below it. Exclude settings, debug symbols, logs and
+`_selfupdate`. With Node.js, Playwright and Edge available, run `node tests/monitor.cjs`
+to exercise the Monitor interface using simulated hardware and update messages.
+
 ## Project layout
 
 | Path | Contents |
 |---|---|
 | `MainWindow.xaml.cs`, `Api.cs` | WebView2 host and the bridge between the UI and the C# back end |
+| `Updater.cs`, `InstallUpdate.ps1` | GitHub release verification, installation, restoration and restart |
 | `Sampler.cs`, `Counters.cs`, `HwSensors.cs`, `Proc.cs` | Live monitoring: performance counters, sensors, processes |
 | `Storage.cs`, `Health.cs`, `DiskTools.cs`, `Usb.cs`, `Recovery.cs` | Disk management, SMART, imaging, USB and recovery |
 | `Finder.cs`, `Space.cs`, `Scan.cs` | File search, duplicates, space analysis |

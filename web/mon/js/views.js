@@ -3,41 +3,156 @@
 
 /* ================= SENSORS ================= */
 Views.sensors = (() => {
-  let sig = '', rows = new Map(), pinCharts = [], pinSig = '', vis = new Set();
-  const io = new IntersectionObserver(es => es.forEach(e => { const id = e.target.dataset.id; if (e.isIntersecting) vis.add(id); else vis.delete(id); }), { root: $('#view-sensors .vbody') });
+  const body = $('#se-table tbody'), filter = $('#se-filter'), fold = $('#se-fold');
+  const rows = new Map(), visible = new Set(), collapsed = new Set();
+  let sig = '', pinCharts = [], pinSig = '', groups = [], types = [], volts = false;
+  const io = new IntersectionObserver(entries => {
+    for (const e of entries) {
+      const row = rows.get(e.target.dataset.id);
+      if (!row || row.tr !== e.target) continue;
+      if (e.isIntersecting && !row.tr.hidden) { visible.add(row); paint(row); }
+      else visible.delete(row);
+    }
+  }, { root: $('#view-sensors .vbody'), rootMargin: '80px 0px' });
   const typeMax = t => ({ Load: 100, Control: 100, Level: 100, Humidity: 100, Temperature: 110 }[t]);
-  function visible() {
-    const q = $('#se-filter').value.trim().toLowerCase(); const hide = new Set(S.hiddenSensorTypes);
-    return St.tick.hw.sensors.filter(s => !hide.has(s.t) && (!q || s.n.toLowerCase().includes(q) || s.t.toLowerCase().includes(q) || ((St.hw.get(s.hw) || {}).name || '').toLowerCase().includes(q)));
+  const categories = { Voltage: 'Voltages', Temperature: 'Temperatures', Power: 'Power', Current: 'Current',
+    Fan: 'Fans', Control: 'Controls', Clock: 'Clocks', Load: 'Load', SmallData: 'Small data', Data: 'Data', Throughput: 'Throughput' };
+  const devices = { Cpu: 'CPU', GpuNvidia: 'GPU', GpuAmd: 'GPU', GpuIntel: 'GPU', Memory: 'RAM',
+    Motherboard: 'Motherboard', SuperIO: 'Super I/O', Storage: 'Drive', Psu: 'PSU' };
+  const category = t => categories[t] || t;
+  // Preserve the vendor's label and identify only explicitly named rails. VIN inputs
+  // are board-specific and the voltage alone cannot tell us what is connected.
+  function purpose(s, hw) {
+    if (s.t !== 'Voltage') return '';
+    const n = s.n.trim(), gpu = hw.type.startsWith('Gpu');
+    if (/vid\b/i.test(n)) return 'Requested voltage';
+    if (/\b(vbat|cmos|rtc battery)\b/i.test(n)) return 'RTC battery';
+    if (/\b(5vsb|5v standby|3(v|\.3v)sb)\b/i.test(n)) return 'Standby supply';
+    if (/^(?:\+|-)?(?:12|5|3\.3)\s*v$/i.test(n)) return 'Shared supply rail';
+    if (/\b(vram|gpu memory)\b/i.test(n) || (gpu && /memory|vddq|mvdd/i.test(n))) return 'Graphics memory';
+    if (/\b(vddq|vddio[ _/-]?mem)\b/i.test(n)) return 'Memory I/O';
+    if (/\b(dram|dimm|ddr\d?|ram|vdimm)\b/i.test(n)) return 'System memory';
+    if (/soc\b/i.test(n)) return gpu ? 'GPU system on chip' : 'System on chip';
+    if (/\b(pch|chipset)\b/i.test(n)) return 'Chipset';
+    if (/gpu core|gfx|vddgfx/i.test(n) || (gpu && /core|vddc/i.test(n))) return 'Graphics core supply';
+    if (/\b(cpu (v?core|vdd)|vcore|vddcr_cpu)\b/i.test(n) || (hw.type === 'Cpu' && /core/i.test(n))) return 'CPU core';
+    if (/^(?:voltage|vin|in)\s*#?\d+$/i.test(n)) return 'Unassigned input';
+    return '';
   }
   function chips() {
-    const types = [...new Set(St.tick.hw.sensors.map(s => s.t))].sort();
-    $('#se-types').innerHTML = types.map(t => `<span class="chip ${S.hiddenSensorTypes.includes(t) ? '' : 'on'}" data-t="${t}">${t}</span>`).join('');
-    $$('#se-types .chip').forEach(c => c.onclick = e => {
-      const t = c.dataset.t;
-      if (e.ctrlKey) S.hiddenSensorTypes = types.filter(x => x !== t);         // ctrl-click = solo
-      else S.hiddenSensorTypes = S.hiddenSensorTypes.includes(t) ? S.hiddenSensorTypes.filter(x => x !== t) : [...S.hiddenSensorTypes, t];
-      saveSettings(); sig = ''; chips(); tick();
-    });
+    const box = $('#se-types');
+    box.replaceChildren();
+    for (const t of types) {
+      const b = document.createElement('button');
+      const on = volts ? t === 'Voltage' : !S.hiddenSensorTypes.includes(t);
+      b.className = 'chip' + (on ? ' on' : '');
+      b.setAttribute('aria-pressed', on);
+      b.textContent = category(t);
+      b.title = 'Ctrl-click to show only ' + category(t).toLowerCase();
+      b.onclick = e => {
+        const hide = volts ? types.filter(x => x !== 'Voltage') : S.hiddenSensorTypes;
+        volts = false;
+        S.hiddenSensorTypes = e.ctrlKey ? types.filter(x => x !== t) : on ? [...hide, t] : hide.filter(x => x !== t);
+        saveSettings(); refresh();
+      };
+      box.appendChild(b);
+    }
+    $('#se-volts').classList.toggle('on', volts);
+    $('#se-volts').setAttribute('aria-pressed', volts);
   }
-  function build(list) {
-    const tb = $('#se-table tbody'); tb.innerHTML = ''; rows.clear(); io.disconnect(); vis.clear();
-    const byHw = new Map(); list.forEach(s => (byHw.get(s.hw) || byHw.set(s.hw, []).get(s.hw)).push(s));
-    for (const [hwId, ss] of byHw) {
-      const hw = St.hw.get(hwId) || { name: hwId, type: '' }; const par = hw.parent ? St.hw.get(hw.parent) : null;
-      tb.appendChild(h(`<tr class="grp"><td></td><td colspan="6">${esc(hw.name)}<span class="gsub">${esc(hw.type)}${par ? ' · ' + esc(par.name) : ''} · ${esc(hwId)}</span></td></tr>`));
-      for (const s of ss) {
-        const tr = h(`<tr data-id="${esc(s.id)}"><td><span class="star ${S.pinned.includes(s.id) ? 'on' : ''}">${S.pinned.includes(s.id) ? '&#xE735;' : '&#xE734;'}</span></td><td>${esc(s.n)}</td><td class="r num v"></td><td class="r num mn muted"></td><td class="r num mx muted"></td><td><canvas class="spk"></canvas></td><td class="muted">${s.t}</td></tr>`);
-        tr.querySelector('.star').onclick = () => togglePin(s.id);
-        tr.oncontextmenu = e => ctxMenu(e.clientX, e.clientY, [{ label: S.pinned.includes(s.id) ? 'Unpin graph' : 'Pin graph', click: () => togglePin(s.id) }, { label: 'Copy identifier', click: () => navigator.clipboard.writeText(s.id) }, { label: 'Copy value', click: () => navigator.clipboard.writeText(F.sensor(s.t, St.sens.get(s.id).v)) }]);
-        tb.appendChild(tr); rows.set(s.id, { tr, v: tr.querySelector('.v'), mn: tr.querySelector('.mn'), mx: tr.querySelector('.mx'), cv: tr.querySelector('canvas'), t: s.t });
-        io.observe(tr);
-      }
+  function clearRows() {
+    io.disconnect(); visible.clear(); rows.clear(); groups = []; body.replaceChildren();
+  }
+  function setFoldLabel() {
+    fold.disabled = !groups.length;
+    fold.textContent = groups.some(g => !collapsed.has(g.key)) ? 'Collapse all' : 'Expand all';
+  }
+  function layout(group) {
+    const open = !collapsed.has(group.key);
+    group.button.setAttribute('aria-expanded', open);
+    for (const section of group.sections) {
+      section.tr.hidden = !open;
+      const show = open && !collapsed.has(section.key);
+      section.button.setAttribute('aria-expanded', show);
+      for (const row of section.rows) row.tr.hidden = !show;
     }
   }
-  function togglePin(id) { S.pinned = S.pinned.includes(id) ? S.pinned.filter(x => x !== id) : [...S.pinned, id]; saveSettings(); sig = ''; pinSig = ''; tick(); }
+  function build(sensors) {
+    clearRows();
+    const q = filter.value.trim().toLowerCase(), hide = new Set(S.hiddenSensorTypes);
+    const byDevice = new Map(), paths = new Map();
+    const order = Object.keys(categories);
+    types = [...new Set(sensors.map(s => s.t))].sort((a, b) =>
+      (order.indexOf(a) + 1 || 99) - (order.indexOf(b) + 1 || 99) || a.localeCompare(b));
+    chips();
+    for (const s of sensors) {
+      if (volts ? s.t !== 'Voltage' : hide.has(s.t)) continue;
+      if (!paths.has(s.hw)) paths.set(s.hw, hardwarePath(s.hw));
+      const path = paths.get(s.hw), hw = path.at(-1), label = devices[hw.type] || hw.type;
+      const source = path.slice(0, -1).reverse().map(x => x.name).join(' / ');
+      const role = purpose(s, hw);
+      if (q && ![s.n, s.t, category(s.t), hw.name, hw.type, label, source, role, s.id].join(' ').toLowerCase().includes(q)) continue;
+      if (!byDevice.has(hw.id)) byDevice.set(hw.id, { hw, label, count: 0, byType: new Map() });
+      const group = byDevice.get(hw.id);
+      if (!group.byType.has(s.t)) group.byType.set(s.t, []);
+      group.byType.get(s.t).push({ s, role, source });
+      group.count++;
+    }
+    const fragment = document.createDocumentFragment();
+    for (const { hw, label, count, byType } of byDevice.values()) {
+      const tr = h(`<tr class="se-hw"><td colspan="7"><button title="${esc(hw.id)}"><span class="se-kind">${esc(label)}</span><strong>${esc(hw.name)}</strong><span class="se-total">${count} reading${count === 1 ? '' : 's'}</span></button></td></tr>`);
+      const group = { key: hw.id, button: $('button', tr), sections: [] };
+      groups.push(group); fragment.append(tr);
+      const toggle = key => {
+        if (collapsed.has(key)) collapsed.delete(key); else collapsed.add(key);
+        layout(group); setFoldLabel();
+      };
+      group.button.onclick = () => toggle(group.key);
+      for (const t of types) {
+        const items = byType.get(t);
+        if (!items) continue;
+        const sub = h(`<tr class="se-section"><td colspan="7"><button>${esc(category(t))}<span>${items.length}</span></button></td></tr>`);
+        const section = { key: hw.id + '|' + t, button: $('button', sub), tr: sub, rows: [] };
+        section.button.onclick = () => toggle(section.key);
+        group.sections.push(section); fragment.append(sub);
+        for (const { s, source, role } of items) {
+          const detail = [role, source].filter(Boolean).join(' · ');
+          const row = h(`<tr data-id="${esc(s.id)}"><td><button class="star"></button></td><td title="${esc([s.n, detail, s.id].filter(Boolean).join(' · '))}">${esc(s.n)}<small>${esc(detail)}</small></td><td class="r num v"></td><td class="r num mn"></td><td class="r num mx"></td><td class="r num avg"></td><td><canvas class="spk"></canvas></td></tr>`);
+          const r = { tr: row, s, star: $('.star', row), v: $('.v', row), mn: $('.mn', row), mx: $('.mx', row), avg: $('.avg', row), cv: $('canvas', row) };
+          setPin(r); r.star.onclick = () => togglePin(s.id);
+          row.oncontextmenu = e => ctxMenu(e.clientX, e.clientY, [
+            { label: S.pinned.includes(s.id) ? 'Unpin graph' : 'Pin graph', click: () => togglePin(s.id) },
+            { label: 'Copy identifier', click: () => navigator.clipboard.writeText(s.id) },
+            { label: 'Copy value', click: () => navigator.clipboard.writeText(F.sensor(s.t, s.v)) }
+          ]);
+          rows.set(s.id, r); section.rows.push(r); fragment.append(row);
+        }
+      }
+      layout(group);
+    }
+    if (!rows.size) {
+      const why = !sensors.length ? 'No hardware readings available.' : volts && !types.includes('Voltage')
+        ? 'No voltage readings reported by this hardware or its drivers.' : 'No matching sensors. Try Show all or a different search.';
+      fragment.append(h(`<tr><td colspan="7" class="se-empty">${why}</td></tr>`));
+    }
+    body.append(fragment);
+    for (const r of rows.values()) io.observe(r.tr);
+    $('#se-count').textContent = `${rows.size} of ${sensors.length} sensors · ${groups.length} device${groups.length === 1 ? '' : 's'}`;
+    setFoldLabel();
+  }
+  function setPin(row) {
+    const on = S.pinned.includes(row.s.id);
+    row.star.classList.toggle('on', on); row.star.setAttribute('aria-pressed', on);
+    row.star.title = (on ? 'Unpin ' : 'Pin ') + row.s.n;
+    row.star.textContent = on ? '\uE735' : '\uE734';
+  }
+  function togglePin(id) {
+    S.pinned = S.pinned.includes(id) ? S.pinned.filter(x => x !== id) : [...S.pinned, id];
+    if (rows.has(id)) setPin(rows.get(id));
+    saveSettings(); pins();
+  }
   function pins() {
-    const ps = S.pinned.filter(id => St.sens.has(id)); const s2 = ps.join('|');
+    const ps = S.pinned.filter(id => St.sens.has(id)); const s2 = St.hwVer + '|' + ps.join('|');
     if (s2 !== pinSig) {
       pinSig = s2; const el = $('#se-pinned');
       el.innerHTML = ps.map((id, i) => { const s = St.sens.get(id); const hw = St.hw.get(s.hw); return `<div class="card"><div class="ch">${esc(s.n)}<span class="sub">${esc(shortHw(hw))}</span><span class="r mono" id="pinv-${i}"></span><button class="tbtn" data-unpin="${esc(id)}" title="Unpin">&#xE711;</button></div><div class="chartbox short"><canvas></canvas></div></div>`; }).join('');
@@ -48,24 +163,56 @@ Views.sensors = (() => {
     ps.forEach((id, i) => { const s = St.sens.get(id); const e = $('#pinv-' + i); if (e) e.textContent = F.sensor(s.t, s.v); });
     pinCharts.forEach(c => c.draw());
   }
-  function tick() {
-    if (!St.tick.hw) { $('#se-table tbody').innerHTML = `<tr><td colspan="7" class="muted" style="padding:20px">Hardware sensors unavailable${St.lhm ? '' : ' — LibreHardwareMonitor failed to open (see xenomon.log). Admin + PawnIO driver are required for CPU/motherboard sensors.'}</td></tr>`; return; }
-    if (!$('#se-types').children.length) chips();
-    const s2 = St.hwVer + '|' + $('#se-filter').value + '|' + S.hiddenSensorTypes.join(',') + '|' + S.pinned.join(',');
-    if (s2 !== sig) { build(visible()); sig = s2; }
-    for (const [id, r] of rows) {
-      const s = St.sens.get(id); if (!s) continue;
-      const v = F.sensor(s.t, s.v); if (r.v.textContent !== v) { r.v.textContent = v; if (s.t === 'Temperature') r.v.style.color = tempColor(s.v); }
-      const mn = F.sensor(s.t, s.mn), mx = F.sensor(s.t, s.mx); if (r.mn.textContent !== mn) r.mn.textContent = mn; if (r.mx.textContent !== mx) r.mx.textContent = mx;
-      if (vis.has(id)) spark(r.cv, ring(H.sens, id), s.t === 'Temperature' ? '--c-temp' : '--c-cpu', typeMax(s.t), false);
+  function paint(row) {
+    if (row.tr.hidden) return;
+    const { s } = row, history = H.sens.get(s.id);
+    if (!history) return;
+    let sum = 0, n = 0, max = -Infinity, min = Infinity;
+    for (const v of history.a) if (v != null) { sum += v; n++; if (v > max) max = v; if (v < min) min = v; }
+    const set = (cell, value) => {
+      const text = F.sensor(s.t, value);
+      if (cell.textContent !== text) cell.textContent = text;
+    };
+    set(row.v, s.v); set(row.mn, s.mn); set(row.mx, s.mx); set(row.avg, n ? sum / n : null);
+    if (s.t === 'Temperature') row.v.style.color = s.v == null ? '' : tempColor(s.v);
+    if (s.t === 'Voltage' && n) {
+      const pad = Math.max(0.01, (max - min) * 0.1);
+      const range = 'History scale · ' + F.sensor(s.t, min - pad) + ' to ' + F.sensor(s.t, max + pad);
+      if (row.cv.title !== range) row.cv.title = range;
+      spark(row.cv, history, '--accent2', max + pad, false, min - pad);
+    } else {
+      spark(row.cv, history, s.t === 'Temperature' ? '--c-temp' : '--c-cpu', typeMax(s.t) || (max > 0 ? max : 1), false);
     }
+  }
+  function tick() {
+    if (!St.tick?.hw) {
+      const state = St.lhm ? 'waiting' : 'offline';
+      if (sig === state) return;
+      sig = state; clearRows(); pinSig = ''; pinCharts = [];
+      $('#se-pinned').replaceChildren(); $('#se-types').replaceChildren(); $('#se-count').textContent = ''; setFoldLabel();
+      body.append(h(`<tr><td colspan="7" class="se-empty">${St.lhm ? 'Waiting for hardware readings…' : 'Hardware monitoring is offline. Check xenosuite.log and your sensor drivers.'}</td></tr>`));
+      return;
+    }
+    if (sig !== St.hwVer) { sig = St.hwVer; build(St.tick.hw.sensors); }
+    for (const row of visible) paint(row);
     pins();
   }
-  $('#se-filter').addEventListener('input', debounce(() => { sig = ''; tick(); }, 150));
+  function refresh() {
+    sig = ''; tick();
+    $('#view-sensors .vbody').scrollTop = 0;
+  }
+  fold.onclick = () => {
+    if (groups.some(g => !collapsed.has(g.key))) groups.forEach(g => collapsed.add(g.key));
+    else collapsed.clear();
+    groups.forEach(layout); setFoldLabel();
+  };
+  $('#se-volts').onclick = () => { volts = !volts; if (volts) collapsed.clear(); refresh(); };
+  $('#se-all').onclick = () => { volts = false; S.hiddenSensorTypes = []; filter.value = ''; collapsed.clear(); saveSettings(); refresh(); };
+  filter.addEventListener('input', debounce(() => { if (filter.value.trim()) collapsed.clear(); refresh(); }, 120));
   $('#se-reset').onclick = () => Host.call('resetMinMax').then(() => toast('Min/max reset'));
   $('#se-report').onclick = () => Host.call('hwReport').then(f => toast('Report: ' + f));
   $('#se-log').onclick = toggleLog;
-  return { tick, show() { sig = ''; pinSig = ''; } };
+  return { tick };
 })();
 
 /* ================= NETWORK ================= */
@@ -290,10 +437,69 @@ Views.system = (() => {
 
 /* ================= SETTINGS ================= */
 Views.settings = (() => {
+  const update = { state: 'idle', info: null, pct: 0, error: '' };
+  function drawUpdate() {
+    if (!$('#up-check')) return;
+    const { state, info, pct, error } = update;
+    const busy = ['checking', 'installing', 'restart'].includes(state);
+    const messages = {
+      idle: 'Check GitHub for the latest Windows release.',
+      checking: 'Checking GitHub…',
+      ready: info?.newer ? 'Version ' + info.latest + ' available' + (info.size ? ' · ' + F.bytes(info.size, 1) : '') :
+        info?.latest === info?.current ? 'You’re up to date.' : 'Your build is ahead of the public release (' + info?.latest + ').',
+      installing: pct === 100 ? 'Verifying and preparing the update…' : 'Downloading update · ' + pct + '%',
+      restart: 'Update verified. XenoSuite is restarting…',
+      error
+    };
+    $('#up-status').textContent = messages[state] + (state === 'ready' && info.newer && !info.canInstall ? ' · ' + info.why : '');
+    $('#up-status').classList.toggle('up-error', state === 'error');
+    $('#up-check').disabled = busy;
+    $('#up-check').textContent = state === 'error' ? 'Try again' : 'Check for updates';
+    $('#up-apply').hidden = !(state === 'ready' && info.newer && info.canInstall);
+    $('#up-progress').hidden = state !== 'installing';
+    $('#up-progress').value = pct;
+    const notes = state === 'ready' && info.newer ? info.notes : '';
+    $('#up-notes').hidden = !notes;
+    $('#up-notes').textContent = notes || '';
+  }
+  function updateError(e) {
+    update.state = 'error'; update.error = e.message || 'Update could not be completed.';
+    drawUpdate();
+  }
+  async function checkUpdate() {
+    if (!['idle', 'ready', 'error'].includes(update.state)) return;
+    update.state = 'checking'; drawUpdate();
+    try {
+      update.info = await Host.call('updateCheck');
+      update.state = 'ready'; drawUpdate();
+    } catch (e) { updateError(e); }
+  }
+  async function applyUpdate() {
+    const info = update.info;
+    if (update.state !== 'ready' || !info?.canInstall || !info.newer) return;
+    if (!await confirmBox('Update XenoSuite to ' + info.latest + '?',
+      'XenoSuite will verify the download, close and reopen. Finish any work and stop CSV logging first. Your saved settings will be kept.', 'Update and restart')) return;
+    if (update.state !== 'ready' || info !== update.info) return;
+    update.state = 'installing'; update.pct = 0; drawUpdate();
+    try {
+      const r = await Host.call('updateApply', { version: info.latest, digest: info.digest });
+      if (!r.ok) throw new Error(r.error);
+      update.state = 'restart'; drawUpdate();
+    } catch (e) { updateError(e); }
+  }
+  Host.on('updateProgress', ({ pct }) => {
+    if (update.state !== 'installing') return;
+    update.pct = clamp(pct, 0, 100); drawUpdate();
+  });
   function render() {
     const sel = (id, opts, cur) => `<select id="${id}">${opts.map(([v, l]) => `<option value="${v}" ${String(v) === String(cur) ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
     const sw = (id, on) => `<span class="switch ${on ? 'on' : ''}" id="${id}"></span>`;
     $('#st-body').innerHTML = `<div class="set">
+      <h4>XenoSuite updates</h4>
+      <span class="sl">Installed version <b class="mono">${esc(St.info.version || '—')}</b><small>Ragnarlothx/XenoSuite · Windows x64</small></span>
+      <div class="up-controls"><button id="up-check" class="btn sm sec">Check for updates</button><button id="up-apply" class="btn sm" hidden>Update now</button><span id="up-status" role="status"></span></div>
+      <progress id="up-progress" max="100" aria-label="Download progress" hidden></progress>
+      <div id="up-notes" aria-label="Release notes" hidden></div>
       <h4>Sampling</h4>
       <span class="sl">Sample interval<small>How often everything is polled</small></span>${sel('set-int', [[250, '250 ms'], [500, '500 ms'], [1000, '1 s'], [2000, '2 s'], [5000, '5 s']], S.interval)}
       <span class="sl">History length<small>Samples kept per graph</small></span>${sel('set-hist', [[60, '60'], [120, '120'], [300, '300'], [600, '600'], [1800, '1800']], S.history)}
@@ -315,6 +521,9 @@ Views.settings = (() => {
       <span class="sl">Data folder<small>logs, snapshots, reports, registry backups</small></span><span><button class="btn sm sec" id="set-open">Open data folder</button></span>
       <span class="sl">Reset</span><span><button class="btn sm sec" id="set-reset">Reset all settings</button></span>
     </div>`;
+    $('#up-check').onclick = checkUpdate;
+    $('#up-apply').onclick = applyUpdate;
+    drawUpdate();
     $('#set-int').onchange = e => setInterval_(+e.target.value);
     $('#set-hist').onchange = e => resizeHistory(+e.target.value);
     $('#set-theme').onchange = e => setTheme(e.target.value);

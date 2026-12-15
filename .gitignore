@@ -5,3 +5,4 @@ release/
 *.pdb
 .vs/
 *.user
+_selfupdate/

@@ -151,7 +151,6 @@ namespace XenoSuite
             if (PartStyle(Wmi.Ui(d, "PartitionStyle")) == "RAW")
                 throw new InvalidOperationException("Disk is not initialized. Initialize it (GPT or MBR) first.");
 
-            uint newPart = 0; char newLetter = '\0';
             Wmi.Invoke(d, "CreatePartition", inp =>
             {
                 if (sizeMB > 0) inp["Size"] = (ulong)sizeMB * 1024 * 1024;

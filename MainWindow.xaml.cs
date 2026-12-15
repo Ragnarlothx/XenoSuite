@@ -35,6 +35,8 @@ namespace XenoSuite
         int postPending;           // 1 while a tick is queued on the UI thread → the sampler drops a frame instead of piling up
         Thread loop;
         CsvLog csv;
+        int pendingWork;
+        bool updating;
         Rect normalBounds; bool mini;
         DispatcherTimerLite devTimer;
 
@@ -228,9 +230,29 @@ namespace XenoSuite
                 id = o["id"] is JsonValue iv && iv.TryGetValue<int>(out var n) ? n : 0;
                 string method = o["method"]?.GetValue<string>() ?? "";
                 var a = o["args"] as JsonObject ?? new JsonObject();
-                if (UiMethods.Contains(method)) result = Ui(method, a, page, cw);
-                else if (DiskMethods.Contains(method)) result = await Task.Run(() => Api.Dispatch(method, a));
-                else if (AuditMethods.Contains(method)) result = await Task.Run(() => Audit.Dispatch(method, a));
+                if (method == "updateApply")
+                {
+                    if (page != "mon" || updating || Updater.Installing) throw new InvalidOperationException("An update is already in progress.");
+                    if (pendingWork != 0 || Jobs.HasRunning || csv != null)
+                        throw new InvalidOperationException("Finish active tasks and stop CSV logging before updating.");
+                    // Guard on the UI thread, including the interval between staging and shutdown.
+                    updating = true;
+                    try
+                    {
+                        result = await Task.Run(() => Tools.Dispatch(method, a, this));
+                        if (result is not UpdateStarted) updating = false;
+                    }
+                    catch { updating = false; throw; }
+                }
+                else if (updating && method == "logStart") throw new InvalidOperationException("Finish the update before logging.");
+                else if (UiMethods.Contains(method)) result = Ui(method, a, page, cw);
+                else if (DiskMethods.Contains(method) || AuditMethods.Contains(method))
+                {
+                    if (updating) throw new InvalidOperationException("Finish the update before starting another task.");
+                    pendingWork++;
+                    try { result = await Task.Run(() => DiskMethods.Contains(method) ? Api.Dispatch(method, a) : Audit.Dispatch(method, a)); }
+                    finally { pendingWork--; }
+                }
                 else result = await Task.Run(() => Tools.Dispatch(method, a, this));
             }
             catch (Exception ex)
@@ -248,7 +270,9 @@ namespace XenoSuite
             {
                 case "ready":
                     if (page == "mon") { monReady = true; Hw.ForceMeta(); StartLoop(); }
-                    return new { admin = IsAdmin(), cores = Environment.ProcessorCount, data = DataDir, machine = Environment.MachineName, version = typeof(App).Assembly.GetName().Version?.ToString(3), sysDrive = Path.GetPathRoot(Environment.SystemDirectory), page };
+                    var updateResult = page == "mon" ? Environment.GetEnvironmentVariable("XENOSUITE_UPDATE_RESULT") : null;
+                    if (updateResult != null) Environment.SetEnvironmentVariable("XENOSUITE_UPDATE_RESULT", null);
+                    return new { admin = IsAdmin(), cores = Environment.ProcessorCount, data = DataDir, machine = Environment.MachineName, version = typeof(App).Assembly.GetName().Version?.ToString(3), sysDrive = Path.GetPathRoot(Environment.SystemDirectory), page, updateResult };
                 case "hwMeta": Hw.ForceMeta(); return true;
                 case "suiteNav": ShowPage(a["to"]?.GetValue<string>() ?? "mon"); return true;
                 case "setInterval": intervalMs = Math.Clamp((int)a["ms"], 250, 10000); return intervalMs;
@@ -357,7 +381,7 @@ namespace XenoSuite
         public CsvLog(string f) { File = f; Directory.CreateDirectory(Path.GetDirectoryName(f)); w = new StreamWriter(f, false, new UTF8Encoding(false)) { AutoFlush = true }; }
         public void Write(double cpuTotal, ulong memUsed, HwSensors hw)
         {
-            if (w == null) return;
+            if (w == null || (cols == null && hw.Ok && hw.MetaVersion == 0)) return;
             try
             {
                 var (ids, labels, vals) = hw.Ok ? hw.Table() : (Array.Empty<string>(), Array.Empty<string>(), Array.Empty<double?>());
