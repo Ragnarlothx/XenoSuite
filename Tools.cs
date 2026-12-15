@@ -28,6 +28,19 @@ namespace XenoSuite
         {
             switch (m)
             {
+                // ---- self-update (GitHub latest release) ----
+                case "updateCheck": return Updater.Check().GetAwaiter().GetResult();
+                case "updateApply":
+                {
+                    var info = Updater.Check().GetAwaiter().GetResult();
+                    if (!info.Newer) return new { ok = false, error = "You're already on the latest version." };
+                    if (!info.CanInstall) return new { ok = false, error = info.Why };
+                    var root = Updater.DownloadAndStage(info, pct => w.Push("updateProgress", new { pct }, "mon")).GetAwaiter().GetResult();
+                    Updater.LaunchInstaller(root);
+                    // let this reply reach the UI, then close so the installer can swap the files and reopen us
+                    w.Dispatcher.InvokeAsync(async () => { await System.Threading.Tasks.Task.Delay(500); System.Windows.Application.Current.Shutdown(); });
+                    return new { ok = true, version = info.Latest };
+                }
                 case "procMeta": return ProcMeta(a["pids"].AsArray().Select(x => (int)x).ToArray(), B(a, "fresh"));
                 case "procDetails": return ProcDetails(I(a, "pid"));
                 case "procKill": return ProcKill(I(a, "pid"), B(a, "tree"));
